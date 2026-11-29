@@ -218,3 +218,23 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local guard personal information
+guards.json
+
+# Runtime and generated files
+live_count.txt
+live_count.txt.tmp
+monitor_status.json
+phase1_output.mp4
+last_frame_debug.jpg
+
+# Local backups
+*_backup.py
+*_before_*.py
+*.bak
+pre_*_backup_*/
+
+
+# Local configuration backups
+max_capacity_backup.json
