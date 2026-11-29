@@ -27,12 +27,22 @@ HOW MAIN.PY USES THIS MODULE
 """
 
 import json
+import logging
 import os
 import random
 import time
 import tkinter as tk
 from collections import deque
 from tkinter import ttk
+
+logger = logging.getLogger("mem2dashboard")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(
+        logging.Formatter("[%(levelname)s] %(asctime)s %(name)s: %(message)s", "%H:%M:%S")
+    )
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
 
 # ---------------------------------------------------------------- settings
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -245,14 +255,21 @@ class Dashboard:
         return read_live_count()
 
     def _tick(self):
-        c = self._get_count()
-        if c is not None:
-            self.update(c)
-        else:
-            self.flash = False
-            if not self.count_provider:
-                self.src_note.config(text="(waiting for live_count.txt ...)")
-        self.root.after(REFRESH_MS, self._tick)
+        try:
+            c = self._get_count()
+            if c is not None:
+                self.update(c)
+            else:
+                self.flash = False
+                if not self.count_provider:
+                    self.src_note.config(text="(waiting for live_count.txt ...)")
+        except Exception:
+            logger.exception("Dashboard refresh tick failed; keeping refresh loop active")
+        finally:
+            try:
+                self.root.after(REFRESH_MS, self._tick)
+            except tk.TclError:
+                pass
 
     def _refresh_widgets(self):
         st = self.status

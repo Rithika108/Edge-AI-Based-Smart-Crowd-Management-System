@@ -10,6 +10,8 @@ import sys
 import math
 import json
 import os
+import threading
+import time
 import cv2
 import numpy as np
 
@@ -21,14 +23,35 @@ SAVE_OUTPUT = True
 OUTPUT_FILE = os.path.join(BASE_DIR, "phase1_output.mp4")
 LIVE_COUNT_FILE = os.path.join(BASE_DIR, "live_count.txt")
 MAX_CAPACITY_FILE = os.path.join(BASE_DIR, "max_capacity.json")
+MONITOR_STATUS_FILE = os.path.join(BASE_DIR, "monitor_status.json")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
-def _write_dashboard_value(path, value):
-    """Atomically publish a value for the dashboard to read."""
-    temp_path = path + ".tmp"
+def _write_dashboard_value(path, value, retries=5):
+    """Atomically publish a value for the dashboard to read, retrying brief Windows locks."""
+    temp_path = f"{path}.{os.getpid()}.tmp"
     with open(temp_path, "w", encoding="utf-8") as file:
         file.write(value)
-    os.replace(temp_path, path)
+    for attempt in range(retries):
+        try:
+            os.replace(temp_path, path)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.01)
+
+def _write_monitor_status(state, message="", **extra):
+    """Atomically publish MEM 1 monitoring status for MEM 3 / Dashboard sync."""
+    payload = {"state": state, "message": message, "updated_at": time.time()}
+    payload.update(extra)
+    try:
+        _write_dashboard_value(MONITOR_STATUS_FILE, json.dumps(payload))
+    except OSError:
+        pass
+
+def _fail(message):
+    _write_monitor_status("ERROR", message)
+    sys.exit(message)
 
 def crowd_status(pct):
     if pct < 50: return "SAFE", (0, 180, 0)
@@ -37,7 +60,9 @@ def crowd_status(pct):
     return "OVERCROWDED", (0, 0, 255)
 
 def choose_input():
-    if len(sys.argv) > 1: return sys.argv[1]
+    for arg in sys.argv[1:]:
+        if not arg.startswith("--"):
+            return arg
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -297,27 +322,245 @@ class PersonDetector:
         
         return boxes
 
-def annotate_frame(frame, room_poly, detector, length, width, area,
-                   per_person, capacity, detection_frame=None):
-    inference_frame = detection_frame if detection_frame is not None else frame
-    boxes = detector.detect(inference_frame)
-    scale_x = frame.shape[1] / inference_frame.shape[1]
-    scale_y = frame.shape[0] / inference_frame.shape[0]
+def _count_people_from_boxes(boxes, frame_shape, inference_shape, room_poly):
+    scale_x = frame_shape[1] / inference_shape[1]
+    scale_y = frame_shape[0] / inference_shape[0]
+    scaled = []
     count = 0
     for (x1, y1, x2, y2) in boxes:
-        x1 = max(0, min(frame.shape[1] - 1, int(round(x1 * scale_x))))
-        y1 = max(0, min(frame.shape[0] - 1, int(round(y1 * scale_y))))
-        x2 = max(0, min(frame.shape[1] - 1, int(round(x2 * scale_x))))
-        y2 = max(0, min(frame.shape[0] - 1, int(round(y2 * scale_y))))
-        foot = ((x1 + x2) // 2, y2)
-        center = ((x1 + x2) // 2, (y1 + y2) // 2)
+        sx1 = max(0, min(frame_shape[1] - 1, int(round(x1 * scale_x))))
+        sy1 = max(0, min(frame_shape[0] - 1, int(round(y1 * scale_y))))
+        sx2 = max(0, min(frame_shape[1] - 1, int(round(x2 * scale_x))))
+        sy2 = max(0, min(frame_shape[0] - 1, int(round(y2 * scale_y))))
+        foot = ((sx1 + sx2) // 2, sy2)
+        center = ((sx1 + sx2) // 2, (sy1 + sy2) // 2)
         inside = (cv2.pointPolygonTest(room_poly, foot, False) >= 0
                   or cv2.pointPolygonTest(room_poly, center, False) >= 0)
         if inside:
             count += 1
+        scaled.append((sx1, sy1, sx2, sy2, center, inside))
+    return count, scaled
+
+
+class _AsyncDetectionWorker:
+    """Runs MEM 1 person detection in a background thread so video playback never freezes."""
+
+    def __init__(
+        self,
+        detector,
+        room_poly,
+        display_shape,
+        initial_boxes=None,
+        initial_count=0,
+        live_count_path=LIVE_COUNT_FILE,
+    ):
+        self.detector = detector
+        self.room_poly = room_poly
+        self.display_shape = display_shape
+        self.live_count_path = live_count_path
+        self._lock = threading.Lock()
+        self._has_work = threading.Event()
+        self._accepting = True
+        self._drain = False
+        self._force_stop = False
+        self._pending_frame = None
+        self._latest_boxes = list(initial_boxes) if initial_boxes is not None else []
+        self._latest_count = int(initial_count)
+        self._last_nonzero_count = int(initial_count) if int(initial_count) > 0 else None
+        self._completed_detections = 0
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def submit(self, inference_frame):
+        if inference_frame is None or getattr(inference_frame, "size", 0) == 0:
+            return
+        with self._lock:
+            if not self._accepting or self._force_stop:
+                return
+            self._pending_frame = inference_frame.copy()
+            self._has_work.set()
+
+    def get_latest(self):
+        with self._lock:
+            return list(self._latest_boxes), self._latest_count
+
+    def get_last_nonzero_count(self):
+        with self._lock:
+            return self._last_nonzero_count
+
+    @property
+    def completed_detections(self):
+        with self._lock:
+            return self._completed_detections
+
+    def stop(self, drain=True, timeout=2.0):
+        with self._lock:
+            self._accepting = False
+            if drain:
+                self._drain = True
+            else:
+                self._force_stop = True
+                self._pending_frame = None
+            self._has_work.set()
+
+        self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            with self._lock:
+                self._force_stop = True
+                self._pending_frame = None
+                self._has_work.set()
+            return False
+        return True
+
+    def _run(self):
+        while True:
+            self._has_work.wait(timeout=0.2)
+            with self._lock:
+                if self._force_stop:
+                    break
+                frame_to_run = self._pending_frame
+                self._pending_frame = None
+                if frame_to_run is None:
+                    if self._drain:
+                        break
+                    self._has_work.clear()
+                    continue
+                self._has_work.clear()
+            if getattr(frame_to_run, "size", 0) == 0:
+                continue
+            try:
+                boxes = self.detector.detect(frame_to_run)
+                count, _ = _count_people_from_boxes(
+                    boxes, self.display_shape, frame_to_run.shape, self.room_poly
+                )
+            except Exception:
+                continue
+            with self._lock:
+                if self._force_stop:
+                    break
+                self._latest_boxes = boxes
+                self._latest_count = count
+                if count > 0:
+                    self._last_nonzero_count = int(count)
+                self._completed_detections += 1
+            try:
+                _write_dashboard_value(self.live_count_path, f"{count}\n")
+            except OSError:
+                pass
+
+
+def _finalize_video_monitoring(
+    worker,
+    path,
+    frames,
+    peak,
+    final_count=None,
+    last_nonzero_count=None,
+    live_count_path=LIVE_COUNT_FILE,
+    status_writer=_write_monitor_status,
+    stop_timeout=5.0,
+):
+    """
+    Drain & stop worker cleanly before persisting last_valid_count and COMPLETED status.
+    Retains the most recent non-zero valid count when the final frame yields 0, while
+    keeping actual_final_frame_count separately in monitor_status.json.
+    """
+    drained_ok = False
+    worker_count = 0
+    worker_nonzero = None
+    worker_detections = 0
+    if worker is not None:
+        drained_ok = worker.stop(drain=True, timeout=stop_timeout)
+        _, worker_count = worker.get_latest()
+        worker_nonzero = worker.get_last_nonzero_count()
+        worker_detections = worker.completed_detections
+
+    if worker is not None and drained_ok and worker_detections > 0:
+        actual_final_count = int(worker_count)
+    elif final_count is not None and int(final_count) >= 0:
+        actual_final_count = int(final_count)
+    else:
+        actual_final_count = int(worker_count)
+
+    if actual_final_count > 0:
+        last_valid_count = actual_final_count
+    elif worker is not None and drained_ok and worker_nonzero is not None and worker_nonzero > 0:
+        last_valid_count = int(worker_nonzero)
+    elif last_nonzero_count is not None and int(last_nonzero_count) > 0:
+        last_valid_count = int(last_nonzero_count)
+    else:
+        last_valid_count = actual_final_count
+
+    try:
+        _write_dashboard_value(live_count_path, f"{last_valid_count}\n")
+    except OSError:
+        pass
+    status_writer(
+        "COMPLETED",
+        f"Video completed: {os.path.basename(path)} (last valid count: {last_valid_count})",
+        input=path,
+        frames=frames,
+        peak=peak,
+        last_valid_count=last_valid_count,
+        actual_final_frame_count=actual_final_count,
+    )
+    return last_valid_count
+
+
+def _build_completed_frame(frame, last_valid_count, actual_final_count,
+                           length, width, area, per_person, capacity):
+    """Render completion overlay with LAST DETECTED COUNT and replay/close controls."""
+    done_frame = frame.copy()
+    occupancy = last_valid_count / capacity * 100
+    remaining = max(0, capacity - last_valid_count)
+    status, status_colour = crowd_status(occupancy)
+
+    panel = [
+        f"Room: {length:g} m x {width:g} m = {area:.1f} m2",
+        f"Max capacity: {capacity} people ({per_person:g} m2 each)",
+        f"LAST DETECTED COUNT: {last_valid_count}",
+        f"Actual final-frame count: {actual_final_count}",
+        f"Occupancy: {occupancy:.1f} % | Remaining: {remaining}",
+    ]
+    cv2.rectangle(done_frame, (0, 0), (470, 30 + 26 * (len(panel) + 1)), (0, 0, 0), -1)
+    for i, line in enumerate(panel):
+        txt_color = (0, 255, 255) if line.startswith("LAST DETECTED COUNT") else (255, 255, 255)
+        cv2.putText(done_frame, line, (10, 28 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.60, txt_color, 2, cv2.LINE_AA)
+    cv2.putText(done_frame, "Status: " + status, (10, 28 + 26 * len(panel)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.72, status_colour, 2, cv2.LINE_AA)
+
+    cv2.rectangle(done_frame, (0, done_frame.shape[0] - 36),
+                  (done_frame.shape[1], done_frame.shape[0]), (30, 158, 74), -1)
+    cv2.putText(
+        done_frame,
+        "VIDEO COMPLETED - Press R to Replay or Q / Esc to Close",
+        (14, done_frame.shape[0] - 11),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA
+    )
+    return done_frame
+
+
+def annotate_frame(frame, room_poly, detector, length, width, area,
+                   per_person, capacity, detection_frame=None, boxes=None):
+    inference_frame = detection_frame if detection_frame is not None else frame
+    if boxes is None:
+        boxes = detector.detect(inference_frame)
+    count, scaled = _count_people_from_boxes(
+        boxes, frame.shape, inference_frame.shape, room_poly
+    )
+    for person_num, (x1, y1, x2, y2, center, inside) in enumerate(scaled, start=1):
         colour = (0, 255, 0) if inside else (150, 150, 150)
         cv2.rectangle(frame, (x1, y1), (x2, y2), colour, 2)
         cv2.circle(frame, center, 3, colour, -1)
+        label = f"Person {person_num}"
+        (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+        ly1 = max(0, y1 - th - baseline - 6)
+        ly2 = ly1 + th + baseline + 6
+        lx2 = min(frame.shape[1] - 1, x1 + tw + 8)
+        cv2.rectangle(frame, (x1, ly1), (lx2, ly2), colour, -1)
+        cv2.putText(frame, label, (x1 + 4, ly2 - baseline - 3),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
 
     occupancy = count / capacity * 100
     remaining = max(0, capacity - count)
@@ -326,11 +569,11 @@ def annotate_frame(frame, room_poly, detector, length, width, area,
     panel = [
         f"Room: {length:g} m x {width:g} m = {area:.1f} m2",
         f"Max capacity: {capacity} people ({per_person:g} m2 each)",
-        f"People inside: {count}",
+        f"People inside: {count} (Detected: {len(scaled)})",
         f"Occupancy: {occupancy:.1f} %",
         f"Remaining: {remaining}"
     ]
-    cv2.rectangle(frame, (0, 0), (430, 30 + 26 * (len(panel) + 1)), (0, 0, 0), -1)
+    cv2.rectangle(frame, (0, 0), (450, 30 + 26 * (len(panel) + 1)), (0, 0, 0), -1)
     for i, line in enumerate(panel):
         cv2.putText(frame, line, (10, 28 + 26 * i), cv2.FONT_HERSHEY_SIMPLEX,
                     0.62, (255, 255, 255), 2)
@@ -343,24 +586,28 @@ def annotate_frame(frame, room_poly, detector, length, width, area,
     return count, occupancy
 
 def main():
+    hold_on_end = "--hold-on-end" in sys.argv[1:]
+    _write_monitor_status("STARTING", "Selecting input and initializing monitor...")
     path = choose_input()
     if not path:
-        sys.exit("No input selected.")
+        _fail("No input selected.")
+    if not os.path.exists(path):
+        _fail("Input file not found: " + path)
     is_image = os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
     cap = None
     if is_image:
         source_image = cv2.imread(path)
         if source_image is None:
-            sys.exit("Could not open image: " + path)
+            _fail("Could not open image: " + path)
         first = resize_frame(source_image)
     else:
         cap = cv2.VideoCapture(path)
         if not cap.isOpened():
-            sys.exit("Could not open video: " + path)
+            _fail("Could not open video: " + path)
         ok, first = cap.read()
-        if not ok:
+        if not ok or first is None:
             cap.release()
-            sys.exit("Video has no frames.")
+            _fail("Video has no readable frames: " + path)
         first = resize_frame(first)
     try:
         if is_image:
@@ -375,7 +622,7 @@ def main():
     except RuntimeError as e:
         if cap is not None:
             cap.release()
-        sys.exit(str(e))
+        _fail(str(e))
     room_poly, long_side_px, _, room_area_px = room_data
     known_long_side = ask_number("Known LONG room side in metres",10)
     length = known_long_side
@@ -392,53 +639,158 @@ def main():
     print(f"Length            : {length:.2f} m (known long side)\nWidth             : {width:.2f} m (estimated from video)\nRoom area         : {area:.1f} m2 (estimated)\nSpace per person  : {per_person} m2\nMaximum capacity  : {capacity} people\n")
     detector=PersonDetector()
     if is_image:
+        _write_monitor_status("RUNNING", f"Processing image: {os.path.basename(path)}", input=path)
         count, _ = annotate_frame(first, room_poly, detector, length, width,
                                   area, per_person, capacity,
                                   detection_frame=source_image)
         _write_dashboard_value(LIVE_COUNT_FILE, f"{count}\n")
         image_output = os.path.splitext(path)[0] + "_phase1_output.jpg"
         if not cv2.imwrite(image_output, first):
-            sys.exit("Could not save output image: " + image_output)
+            _fail("Could not save output image: " + image_output)
         print(f"Output image saved: {image_output}")
+        _write_monitor_status("COMPLETED", f"Image processed ({count} people)", input=path, count=count)
         cv2.imshow("Phase 1 - Image Occupancy", first)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
         print(f"People counted   : {count}\nOccupancy        : {count / capacity * 100:.1f} %")
         return
 
-    fps=cap.get(cv2.CAP_PROP_FPS) or 25
-    frame_delay_ms=max(1, int(round(1000 / fps)))
-    writer=None
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25
+    if fps <= 0 or fps > 120:
+        fps = 25
+    frame_delay_ms = max(1, int(round(1000 / fps)))
+    writer = None
     if SAVE_OUTPUT:
-        h,w=first.shape[:2]
-        writer=cv2.VideoWriter(OUTPUT_FILE,cv2.VideoWriter_fourcc(*"mp4v"),fps,(w,h))
-    cap.set(cv2.CAP_PROP_POS_FRAMES,0)
-    peak=0; total=0; frames=0; paused=False
-    win="Phase 1 - Room Size and Occupancy"
-    while True:
-        if not paused:
-            ok,frame=cap.read()
-            if not ok: break
-            source_frame=frame
-            frame=resize_frame(source_frame); frames+=1
-            count, occupancy = annotate_frame(
-                frame, room_poly, detector, length, width, area, per_person, capacity,
-                detection_frame=source_frame
-            )
-            _write_dashboard_value(LIVE_COUNT_FILE, f"{count}\n")
-            peak=max(peak,count); total+=count
-            if writer is not None: writer.write(frame)
-        cv2.imshow(win,frame)
-        k=cv2.waitKey(frame_delay_ms if not paused else 50)&0xFF
-        if k in (27,ord("q")): break
-        if k==32: paused=not paused
-    cap.release()
-    if writer is not None: writer.release()
-    cv2.destroyAllWindows()
+        h, w = first.shape[:2]
+        writer = cv2.VideoWriter(OUTPUT_FILE, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    ok0, first_src = cap.read()
+    if not ok0 or first_src is None:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        _fail("Could not read initial video frame.")
+
+    initial_boxes = detector.detect(first_src)
+    initial_count, _ = _count_people_from_boxes(
+        initial_boxes, first.shape, first_src.shape, room_poly
+    )
+    _write_dashboard_value(LIVE_COUNT_FILE, f"{initial_count}\n")
+
+    worker = _AsyncDetectionWorker(
+        detector, room_poly, first.shape,
+        initial_boxes=initial_boxes, initial_count=initial_count
+    )
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    peak = 0
+    total = 0
+    frames = 0
+    last_frame_count = int(initial_count)
+    last_nonzero_count = int(initial_count) if int(initial_count) > 0 else None
+    paused = False
+    completed = False
+    last_frame = first.copy()
+    win = "Phase 1 - Room Size and Occupancy"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    _write_monitor_status("RUNNING", f"Monitoring: {os.path.basename(path)}", input=path)
+
+    try:
+        while True:
+            if not paused and not completed:
+                t_start = time.monotonic()
+                ok, source_frame = cap.read()
+                if not ok or source_frame is None:
+                    completed = True
+                    captured = {}
+
+                    def _capture_and_write_status(state, message="", **extra):
+                        captured.update(extra)
+                        _write_monitor_status(state, message, **extra)
+
+                    displayed_count = _finalize_video_monitoring(
+                        worker,
+                        path,
+                        frames,
+                        peak,
+                        final_count=last_frame_count,
+                        last_nonzero_count=last_nonzero_count,
+                        status_writer=_capture_and_write_status,
+                    )
+                    if not hold_on_end:
+                        break
+                    last_frame = _build_completed_frame(
+                        last_frame,
+                        displayed_count,
+                        captured.get("actual_final_frame_count", 0),
+                        length,
+                        width,
+                        area,
+                        per_person,
+                        capacity,
+                    )
+                else:
+                    frame = resize_frame(source_frame)
+                    frames += 1
+                    worker.submit(source_frame)
+                    latest_boxes, _ = worker.get_latest()
+                    count, occupancy = annotate_frame(
+                        frame, room_poly, detector, length, width, area, per_person, capacity,
+                        detection_frame=source_frame, boxes=latest_boxes
+                    )
+                    if count is not None and count >= 0:
+                        last_frame_count = int(count)
+                        if count > 0:
+                            last_nonzero_count = int(count)
+                    last_frame = frame
+                    peak = max(peak, count)
+                    total += count
+                    if writer is not None:
+                        writer.write(frame)
+                    elapsed_ms = int((time.monotonic() - t_start) * 1000)
+                    wait_ms = max(1, frame_delay_ms - elapsed_ms)
+                if completed:
+                    wait_ms = 50
+            else:
+                wait_ms = 50
+
+            cv2.imshow(win, last_frame)
+            k = cv2.waitKey(wait_ms) & 0xFF
+            try:
+                if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+            except cv2.error:
+                break
+            if k in (27, ord("q"), ord("Q")):
+                break
+            if k == 32 and not completed:
+                paused = not paused
+            if completed and k in (ord("r"), ord("R")):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                last_frame_count = int(initial_count)
+                last_nonzero_count = int(initial_count) if int(initial_count) > 0 else None
+                worker = _AsyncDetectionWorker(
+                    detector, room_poly, first.shape,
+                    initial_boxes=initial_boxes, initial_count=initial_count
+                )
+                _write_dashboard_value(LIVE_COUNT_FILE, f"{initial_count}\n")
+                completed = False
+                paused = False
+                _write_monitor_status("RUNNING", f"Replaying: {os.path.basename(path)}", input=path)
+    finally:
+        if worker is not None and not completed:
+            worker.stop(drain=False)
+        cap.release()
+        if writer is not None:
+            writer.release()
+        cv2.destroyAllWindows()
+
     if frames:
-        avg=total/frames
+        avg = total / frames
         print("----- SUMMARY -----")
         print(f"Frames processed  : {frames}\nPeak people count : {peak}\nAverage count     : {avg:.1f}\nPeak occupancy    : {peak/capacity*100:.1f} %\nAverage occupancy : {avg/capacity*100:.1f} %")
-        if SAVE_OUTPUT: print(f"Output video saved: {OUTPUT_FILE}")
+        if SAVE_OUTPUT:
+            print(f"Output video saved: {OUTPUT_FILE}")
 
 if __name__=="__main__": main()
