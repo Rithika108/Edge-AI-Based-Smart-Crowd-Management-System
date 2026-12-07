@@ -221,6 +221,7 @@ __marimo__/
 
 # Local guard personal information
 guards.json
+smtp_config.json
 
 # Runtime and generated files
 live_count.txt

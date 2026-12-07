@@ -133,6 +133,112 @@ class Mem3GuardsTests(unittest.TestCase):
             disk_status = json.load(f)
         self.assertEqual(disk_status["crowd_status"], "OVERCROWDED")
 
+    def test_smtp_alert_contains_requested_fields_and_all_guard_recipients(self):
+        recipients = [
+            "guard1@example.com",
+            "guard2@example.com",
+            "guard3@example.com",
+            "guard4@example.com",
+        ]
+        smtp_client = mock.MagicMock()
+        smtp_context = mock.MagicMock()
+        smtp_context.__enter__.return_value = smtp_client
+        smtp_context.__exit__.return_value = False
+        config = {
+            "host": "smtp.example.com",
+            "port": 587,
+            "sender": "alerts@example.com",
+            "username": "alerts@example.com",
+            "password": "test-password",
+            "use_tls": True,
+        }
+
+        with mock.patch.object(mem3guards.smtplib, "SMTP", return_value=smtp_context):
+            result = mem3guards.send_guard_alert_email(
+                recipients,
+                "NEAR CAPACITY",
+                75,
+                100,
+                75.0,
+                config=config,
+            )
+
+        email = smtp_client.send_message.call_args.args[0]
+        self.assertEqual(result, recipients)
+        self.assertEqual(email["To"], ", ".join(recipients))
+        for field in (
+            "Total Count: 75",
+            "Max Capacity: 100",
+            "Occupancy %: 75.0%",
+            "Status: NEAR CAPACITY",
+            "Action: Stop Entry",
+        ):
+            self.assertIn(field, email.get_content())
+
+    def test_automatic_alert_triggers_near_capacity_and_observes_cooldown(self):
+        mem3guards.save_gates(self.sample_gates, path=self.guards_path)
+        thread_factory = mock.Mock()
+        thread_factory.return_value.start.side_effect = (
+            lambda: thread_factory.call_args.kwargs["target"]()
+        )
+        with mock.patch.object(
+            mem3guards,
+            "load_smtp_config",
+            return_value={
+                "host": "smtp.example.com",
+                "sender": "alerts@example.com",
+                "password": "test-password",
+            },
+        ), mock.patch.object(mem3guards, "send_guard_alert_email") as send_alert, \
+             mock.patch.object(mem3guards, "update_email_status"), \
+             mock.patch.object(mem3guards.threading, "Thread", thread_factory):
+            for count, expected_status in ((75, "NEAR CAPACITY"), (100, "OVERCROWDED")):
+                dashboard = mock.Mock()
+                dashboard.count = count
+                dashboard.max_capacity = 100
+                dashboard.root.after.side_effect = lambda _delay, callback: callback()
+
+                panel = mem3guards.GuardEmailStatusPanel.__new__(
+                    mem3guards.GuardEmailStatusPanel
+                )
+                panel.dashboard = dashboard
+                panel.guards_path = self.guards_path
+                panel.status_path = self.status_path
+                panel._alert_in_progress = False
+                panel._last_alert_attempt = 0.0
+                panel._last_crowd_status = None
+
+                panel._check_and_send_crowd_alert()
+                panel._check_and_send_crowd_alert()
+
+        self.assertEqual(send_alert.call_count, 2)
+        self.assertEqual(
+            [call.args[1] for call in send_alert.call_args_list],
+            ["NEAR CAPACITY", "OVERCROWDED"],
+        )
+        self.assertEqual(
+            [call.args[4] for call in send_alert.call_args_list],
+            [75.0, 100.0],
+        )
+
+    def test_smtp_password_is_not_written_to_configuration_file(self):
+        config_path = os.path.join(self.tmpdir.name, "smtp_config.json")
+        config = {
+            "host": "smtp.example.com",
+            "port": 587,
+            "sender": "alerts@example.com",
+            "username": "alerts@example.com",
+            "password": "secret-password",
+            "use_tls": True,
+        }
+
+        with mock.patch.dict(os.environ, {"SMTP_PASSWORD": ""}):
+            mem3guards.save_smtp_config(config, path=config_path)
+            with open(config_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertNotIn("password", saved)
+            self.assertEqual(os.environ["SMTP_PASSWORD"], "secret-password")
+
     def test_cooldown_preserves_previous_sent_flag(self):
         mem3guards.save_gates(self.sample_gates, path=self.guards_path)
         mem3guards.update_email_status(

@@ -19,12 +19,15 @@ import json
 import logging
 import os
 import re
+import smtplib
+import ssl
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
+from email.message import EmailMessage
 from tkinter import filedialog, messagebox
 
 logger = logging.getLogger("mem3guards")
@@ -37,9 +40,10 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 try:
-    from mem2dashboard import Dashboard
+    from mem2dashboard import Dashboard, get_status
 except ImportError:  # pragma: no cover - allows standalone unit tests without mem2dashboard
     Dashboard = None
+    get_status = None
 
 
 # ---------------------------------------------------------------- settings
@@ -48,10 +52,12 @@ GUARDS_FILE = os.path.join(BASE_DIR, "guards.json")
 EMAIL_STATUS_FILE = os.path.join(BASE_DIR, "email_status.json")
 MONITOR_STATUS_FILE = os.path.join(BASE_DIR, "monitor_status.json")
 LIVE_COUNT_FILE = os.path.join(BASE_DIR, "live_count.txt")
+SMTP_CONFIG_FILE = os.path.join(BASE_DIR, "smtp_config.json")
 PHASE1_SCRIPT = os.path.join(BASE_DIR, "phase1_crowd_monitor.py")
 MAX_GATES = 20
 MAX_GUARDS_PER_GATE = 20
 STATUS_POLL_MS = 1000
+ALERT_COOLDOWN_SECONDS = 300
 SUPPORTED_MEDIA_EXTENSIONS = {
     ".mp4", ".avi", ".mov", ".mkv", ".wmv",
     ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff",
@@ -328,7 +334,93 @@ def load_guards(path=GUARDS_FILE):
 
 def get_guard_emails(path=GUARDS_FILE):
     """Return a list of unique-ordered registered guard email addresses from guards.json."""
-    return [g["email"] for g in load_guards(path) if g.get("email")]
+    return list(dict.fromkeys(
+        g["email"].strip() for g in load_guards(path) if g.get("email", "").strip()
+    ))
+
+
+def load_smtp_config(path=SMTP_CONFIG_FILE):
+    """Load SMTP settings; keep passwords in the SMTP_PASSWORD environment variable."""
+    data = _read_json_safe(path)
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        port = int(data.get("port") or os.getenv("SMTP_PORT", "587"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid SMTP port in {path}.") from exc
+    return {
+        "host": str(data.get("host") or os.getenv("SMTP_HOST", "")).strip(),
+        "port": port,
+        "sender": str(data.get("sender") or os.getenv("SMTP_SENDER", "")).strip(),
+        "username": str(data.get("username") or os.getenv("SMTP_USERNAME", "")).strip(),
+        "use_tls": bool(data.get("use_tls", True)),
+        "password": str(os.getenv("SMTP_PASSWORD", "")).strip(),
+    }
+
+
+def save_smtp_config(config, path=SMTP_CONFIG_FILE):
+    """Persist SMTP connection settings without storing the account password."""
+    try:
+        port = int(config.get("port", 587))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SMTP port must be a number.") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("SMTP port must be between 1 and 65535.")
+
+    clean = {
+        "host": str(config.get("host", "")).strip(),
+        "port": port,
+        "sender": str(config.get("sender", "")).strip(),
+        "username": str(config.get("username", "")).strip(),
+        "use_tls": bool(config.get("use_tls", True)),
+    }
+    _atomic_write_json(path, clean)
+    password = str(config.get("password", "")).strip()
+    if password:
+        os.environ["SMTP_PASSWORD"] = password
+    return clean
+
+
+def send_guard_alert_email(
+    recipients,
+    crowd_status,
+    count,
+    max_capacity,
+    occupancy,
+    config=None,
+):
+    """Send an alert email to the registered guards using the configured SMTP server."""
+    recipients = list(dict.fromkeys(
+        str(address).strip() for address in recipients if str(address).strip()
+    ))
+    if not recipients:
+        raise ValueError("No registered guard email addresses.")
+
+    smtp = load_smtp_config() if config is None else dict(config)
+    missing = [key for key in ("host", "sender", "password") if not smtp.get(key)]
+    if missing:
+        raise ValueError("SMTP settings are incomplete: " + ", ".join(missing))
+
+    email = EmailMessage()
+    email["From"] = smtp["sender"]
+    email["To"] = ", ".join(recipients)
+    email["Subject"] = f"URGENT: Crowd alert - {crowd_status}"
+    email.set_content(
+        "Automatic crowd management alert\n\n"
+        f"Total Count: {count}\n"
+        f"Max Capacity: {max_capacity}\n"
+        f"Occupancy %: {occupancy:.1f}%\n"
+        f"Status: {crowd_status}\n"
+        "Action: Stop Entry\n"
+        "Please stop new entry and check the monitored area immediately."
+    )
+
+    with smtplib.SMTP(smtp["host"], smtp["port"], timeout=20) as server:
+        if smtp.get("use_tls", True):
+            server.starttls(context=ssl.create_default_context())
+        server.login(smtp.get("username") or smtp["sender"], smtp["password"])
+        server.send_message(email, from_addr=smtp["sender"], to_addrs=recipients)
+    return recipients
 
 
 def save_gates(gates, path=GUARDS_FILE, email_status=None):
@@ -1447,6 +1539,22 @@ class GuardEmailStatusPanel(tk.Frame):
         self._last_signature = None
         self._monitor_handle = None
         self._reported_error_proc = None
+        self._alert_in_progress = False
+        self._last_alert_attempt = 0.0
+        self._last_crowd_status = None
+        previous_status = load_email_status(self.status_path, self.guards_path)
+        if (
+            previous_status.get("state") in {"SENT", "COOLDOWN", "FAILED"}
+            and previous_status.get("crowd_status") in {"NEAR CAPACITY", "OVERCROWDED"}
+        ):
+            updated_at = previous_status.get("updated_at")
+            if updated_at:
+                try:
+                    elapsed = (datetime.now() - datetime.fromisoformat(updated_at)).total_seconds()
+                    if 0 <= elapsed < ALERT_COOLDOWN_SECONDS:
+                        self._last_alert_attempt = time.monotonic() - elapsed
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring invalid email status timestamp: %r", updated_at)
 
         self._build()
         self.pack(fill="x", pady=(0, 10))
@@ -1490,6 +1598,21 @@ class GuardEmailStatusPanel(tk.Frame):
             pady=2,
         )
         self.overall_badge.pack(side="left")
+
+        tk.Button(
+            header,
+            text="Email Settings",
+            command=self.open_email_settings,
+            bg="#ffffff",
+            fg=COLORS["primary_dark"],
+            activebackground="#ecf0f1",
+            relief="solid",
+            bd=1,
+            font=("Arial", 9, "bold"),
+            padx=10,
+            pady=2,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 6))
 
         tk.Button(
             header,
@@ -1664,6 +1787,7 @@ class GuardEmailStatusPanel(tk.Frame):
         if signature != self._last_signature:
             self._render_gate_cards(gates)
             self._last_signature = signature
+        self._check_and_send_crowd_alert()
 
     def _refresh_video_status(self):
         dash_mode = ""
@@ -1725,6 +1849,211 @@ class GuardEmailStatusPanel(tk.Frame):
             logger.exception("Error refreshing GuardEmailStatusPanel during poll")
         if self.winfo_exists():
             self.after(self.poll_ms, self._poll)
+
+    def _check_and_send_crowd_alert(self):
+        if self._alert_in_progress:
+            return
+
+        count = getattr(self.dashboard, "count", None)
+        capacity = getattr(self.dashboard, "max_capacity", None)
+        if count is None:
+            try:
+                with open(LIVE_COUNT_FILE, "r", encoding="utf-8") as file:
+                    count = max(int(float(file.read().strip().split()[0])), 0)
+            except (OSError, ValueError, IndexError):
+                count = None
+        if not capacity or capacity <= 0:
+            capacity_data = _read_json_safe(os.path.join(BASE_DIR, "max_capacity.json"))
+            capacity = (
+                capacity_data.get("max_capacity")
+                if isinstance(capacity_data, dict)
+                else None
+            )
+        if count is None or not capacity or capacity <= 0:
+            return
+
+        if get_status is not None:
+            crowd_status, occupancy = get_status(int(count), int(capacity))
+        else:
+            occupancy = 100.0 * int(count) / int(capacity)
+            crowd_status = (
+                "OVERCROWDED" if occupancy >= 100
+                else "NEAR CAPACITY" if occupancy >= 75
+                else "SAFE"
+            )
+        if crowd_status not in {"NEAR CAPACITY", "OVERCROWDED"}:
+            self._last_crowd_status = None
+            return
+
+        now = time.monotonic()
+        if now - self._last_alert_attempt < ALERT_COOLDOWN_SECONDS:
+            if self._last_crowd_status != "COOLDOWN":
+                self._last_crowd_status = "COOLDOWN"
+                update_email_status(
+                    self.dashboard,
+                    sent=False,
+                    state="COOLDOWN",
+                    recipients=get_guard_emails(self.guards_path),
+                    crowd_status=crowd_status,
+                    status_path=self.status_path,
+                    guards_path=self.guards_path,
+                )
+            return
+
+        recipients = get_guard_emails(self.guards_path)
+        try:
+            smtp = load_smtp_config()
+        except ValueError as exc:
+            smtp = {}
+            config_error = str(exc)
+        else:
+            config_error = ""
+        missing_settings = []
+        if not recipients:
+            missing_settings.append("registered guard email addresses")
+        if not smtp.get("host") or not smtp.get("sender") or not smtp.get("password"):
+            missing_settings.append("SMTP settings in Email Settings")
+        if config_error:
+            missing_settings.append(config_error)
+        if missing_settings:
+            if self._last_crowd_status != "CONFIGURATION_ERROR":
+                self._last_crowd_status = "CONFIGURATION_ERROR"
+                update_email_status(
+                    self.dashboard,
+                    sent=False,
+                    state="FAILED",
+                    message="Automatic alert not sent: configure " + " and ".join(missing_settings) + ".",
+                    recipients=recipients,
+                    crowd_status=crowd_status,
+                    status_path=self.status_path,
+                    guards_path=self.guards_path,
+                )
+            return
+
+        self._alert_in_progress = True
+        self._last_alert_attempt = now
+        self._last_crowd_status = crowd_status
+
+        def send_alert():
+            per_guard = []
+            try:
+                send_guard_alert_email(
+                    recipients,
+                    crowd_status,
+                    int(count),
+                    int(capacity),
+                    occupancy,
+                    config=smtp,
+                )
+                per_guard = [{"email": address, "sent": True} for address in recipients]
+                sent = True
+                state = "SENT"
+                message = ""
+            except Exception as exc:
+                logger.exception("Automatic crowd alert email failed")
+                per_guard = [
+                    {"email": address, "sent": False, "error": str(exc)}
+                    for address in recipients
+                ]
+                sent = False
+                state = "FAILED"
+                message = f"Email failed to send: {exc}"
+
+            def finish():
+                self._alert_in_progress = False
+                update_email_status(
+                    self.dashboard,
+                    sent=sent,
+                    state=state,
+                    message=message,
+                    recipients=recipients,
+                    crowd_status=crowd_status,
+                    per_guard=per_guard,
+                    status_path=self.status_path,
+                    guards_path=self.guards_path,
+                )
+
+            try:
+                self.dashboard.root.after(0, finish)
+            except tk.TclError:
+                self._alert_in_progress = False
+
+        threading.Thread(target=send_alert, daemon=True).start()
+
+    def open_email_settings(self):
+        win = tk.Toplevel(self.dashboard.root)
+        win.title("Automatic Guard Email Settings")
+        win.configure(bg=COLORS["bg"])
+        win.resizable(False, False)
+        win.transient(self.dashboard.root)
+        win.grab_set()
+
+        try:
+            config = load_smtp_config()
+        except ValueError as exc:
+            logger.warning("Could not load SMTP settings: %s", exc)
+            config = {"host": "", "port": 587, "sender": "", "username": "", "use_tls": True}
+
+        fields = tk.Frame(win, bg=COLORS["bg"], padx=16, pady=14)
+        fields.pack(fill="both", expand=True)
+        values = {}
+        for label, key, default, show in (
+            ("SMTP Host", "host", config["host"], None),
+            ("SMTP Port", "port", config["port"], None),
+            ("Sender Email", "sender", config["sender"], None),
+            ("SMTP Username", "username", config["username"], None),
+            ("SMTP Password / App Password", "password", "", "*"),
+        ):
+            row = tk.Frame(fields, bg=COLORS["bg"])
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=label, width=24, anchor="w", bg=COLORS["bg"]).pack(side="left")
+            value = tk.StringVar(value=str(default))
+            tk.Entry(row, textvariable=value, width=38, show=show).pack(side="left")
+            values[key] = value
+
+        tls_var = tk.BooleanVar(value=bool(config["use_tls"]))
+        tk.Checkbutton(
+            fields,
+            text="Use STARTTLS",
+            variable=tls_var,
+            bg=COLORS["bg"],
+            activebackground=COLORS["bg"],
+        ).pack(anchor="w", pady=(8, 4))
+
+        def save():
+            settings = {
+                "host": values["host"].get().strip(),
+                "port": values["port"].get().strip(),
+                "sender": values["sender"].get().strip(),
+                "username": values["username"].get().strip(),
+                "password": values["password"].get(),
+                "use_tls": tls_var.get(),
+            }
+            try:
+                save_smtp_config(settings)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Invalid Email Settings", str(exc), parent=win)
+                return
+            win.destroy()
+            messagebox.showinfo(
+                "Email Settings Saved",
+                "The SMTP password is kept only for this application session. "
+                "Enter it again after restarting the application.",
+                parent=self.dashboard.root,
+            )
+
+        tk.Button(
+            fields,
+            text="Save Email Settings",
+            command=save,
+            bg=COLORS["green"],
+            fg="white",
+            activebackground="#17823c",
+            relief="flat",
+            font=("Arial", 10, "bold"),
+            padx=12,
+            pady=6,
+        ).pack(pady=(10, 0))
 
     def open_edit_modal(self):
         win = tk.Toplevel(self.dashboard.root)
